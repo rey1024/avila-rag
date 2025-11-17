@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+vragavila310/
+.env
+
+# Model checkpoints
+*.pt
+*.bin
+*.safetensors
+*.ckpt
+
+# Embeddings and index
+*.faiss
+*.npy
+
+# Dataset hasil generate
+outputs/
+results/
+logs/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Temporary
+tmp/

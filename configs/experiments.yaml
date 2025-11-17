@@ -1,0 +1,120 @@
+master:
+  dataset_dir: "dataset_evaluation/"
+  eval_file: "dataset_rag.xlsx"
+  pdf_dir: "docs/"
+  vector_db: "faiss"
+  index_type: "HNSW"
+  top_k: 5
+  default_temperature: 0.2
+  default_max_tokens: 512
+  device: "cpu"
+  type: "ollama"
+  endpoint : "http://localhost:11434"
+ 
+
+experiments:
+
+  # =============================
+  #  TAHAP 1 — ABLATION CHUNKING
+  # =============================
+
+  - id: "E1.1"
+    active: true      # ubah ke false jika tidak ingin dijalankan
+    description: "Chunk pendek fixed 350"
+    chunking:
+      type: "fixed"
+      size: 350
+      overlap: 0.20
+      semantic_boundary: false
+    embedding:
+      model: "C:/Users/resik/.cache/huggingface/hub/models--BAAI--bge-base-en-v1.5/snapshots/a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+      normalize: true
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+  - id: "E1.2"
+    active: false
+    description: "Chunk sedang fixed 600"
+    chunking:
+      type: "fixed"
+      size: 600
+      overlap: 0.15
+      semantic_boundary: false
+    embedding:
+      model: "BAAI/bge-base-en-v1.5"
+      normalize: true
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+  - id: "E1.3"
+    active: false
+    description: "Semantic chunk berbasis paragraf"
+    chunking:
+      type: "semantic"
+      size: 600
+      overlap: 0.15
+      semantic_boundary: true
+    embedding:
+      model: "BAAI/bge-base-en-v1.5"
+      normalize: true
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+
+  # ================================
+  #  TAHAP 2 — ABLATION EMBEDDINGS
+  # ================================
+
+  - id: "E2.1"
+    active: false
+    description: "Embedding retrieval terbaik"
+    chunking:
+      use_best_from: "E1"   # pipeline akan ambil chunk terbaik dari tahap 1
+    embedding:
+      model: "BAAI/bge-base-en-v1.5"
+      normalize: true
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+  - id: "E2.2"
+    active: false
+    description: "Embedding multilingual baseline"
+    chunking:
+      use_best_from: "E1"
+    embedding:
+      model: "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+      normalize: true
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+
+  # ==================================
+  #  TAHAP 3 — PERBANDINGAN MODEL LLM
+  # ==================================
+
+  - id: "E3.1"
+    active: false
+    description: "LLM pertama: Gemma 7B"
+    chunking:
+      use_best_from: "E1"
+    embedding:
+      use_best_from: "E2"
+    llm:
+      model: "gemma:7b-instruct"
+    output_auto: true
+
+  - id: "E3.2"
+    active: false
+    description: "LLM kedua: LLaMA atau Phi"
+    chunking:
+      use_best_from: "E1"
+    embedding:
+      use_best_from: "E2"
+    llm:
+      model: "meta-llama/Llama-3-8b-instruct"  # bisa diganti phi
+    output_auto: true
