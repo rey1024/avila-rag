@@ -266,7 +266,7 @@ def load_eval_dataset(master: dict):
             raise ValueError(f"Kolom '{col}' tidak ada di Excel.")
 
     # shorten for debugging if needed:
-    #df = df.head(5)
+    df = df.head(10)
 
     data = []
     for _, row in df.iterrows():
@@ -358,6 +358,9 @@ def run_rag_pipeline(exp: dict, master: dict):
         # Retrieve k chunk
         retrieved = faiss_retrieve(q, embedder, index, chunks, top_k=top_k)
         joined_context = "\n".join(retrieved)
+        # contexts_used.append(retrieved)  
+        # simpan retrieved sebagai list bukan string
+        contexts_used.append(retrieved)
 
         # LLM generate answer
         answer = llm_generate(joined_context, q)
@@ -366,9 +369,7 @@ def run_rag_pipeline(exp: dict, master: dict):
         questions.append(q)
         predictions.append(answer)
         references.append(gt_answer)
-        contexts_used.append(joined_context)
-
-     
+        #contexts_used.append(joined_context)
 
         # =============================
         # Retrieval Diagnostics
@@ -428,7 +429,9 @@ def run_rag_pipeline(exp: dict, master: dict):
     ragas_ds = Dataset.from_dict({
         "question": questions,
         "answer": predictions,
-        "contexts": [[c] for c in contexts_used],
+        #"contexts": [[c] for c in contexts_used],
+        "contexts": contexts_used,
+
         "ground_truth": references,
     })
 
@@ -600,6 +603,99 @@ def plot_correctness_histogram(ragas_scores, out_dir):
     plt.close()
     return path
 
+import numpy as np
+import nltk
+from nltk.tokenize import sent_tokenize
+try:
+    nltk.data.find("tokenizers/punkt")
+except LookupError:
+    nltk.download("punkt")
+
+
+from sentence_transformers import util
+
+def cite_answer_sentences_multichunk(
+    answer,
+    retrieved_chunks,
+    retrieved_ids,
+    embedder,
+    threshold=0.30,
+    top_k=3
+):
+    """
+    Memberi citation multi-chunk untuk setiap kalimat dalam jawaban LLM.
+    - Satu kalimat bisa memiliki banyak sumber [src:1,3,4]
+    - Jika tidak ada chunk yang cocok -> [src:LLM]
+    """
+
+    sentences = sent_tokenize(answer)
+    cited_sentences = []
+
+    # Pre-encode chunks untuk efisiensi
+    chunk_embs = embedder.encode(retrieved_chunks, normalize_embeddings=True)
+
+    for s in sentences:
+        s_emb = embedder.encode(s, normalize_embeddings=True)
+
+        # Hitung similarity cosine antara kalimat dan semua chunk
+        sims = util.cos_sim(s_emb, chunk_embs)[0].tolist()
+
+        # Pasangkan similarity dengan chunk id
+        sim_pairs = list(zip(sims, retrieved_ids))
+
+        # Urutkan dari paling mirip
+        sim_pairs.sort(reverse=True, key=lambda x: x[0])
+
+        # Ambil top_k
+        top_pairs = sim_pairs[:top_k]
+
+        # Filter yang memenuhi threshold
+        valid_sources = [cid for sim, cid in top_pairs if sim >= threshold]
+
+        if valid_sources:
+            # Contoh: [src:1,3,7]
+            src_tag = ", ".join(str(c) for c in valid_sources)
+            cited_sentences.append(f"{s} [src:{src_tag}]")
+        else:
+            cited_sentences.append(f"{s} [src:LLM]")
+
+    return " ".join(cited_sentences)
+
+
+def cite_answer_sentences(answer, question, retrieved_chunks, retrieved_ids, embedder, threshold=0.30):
+    """
+    Memberi citation per kalimat dalam jawaban LLM.
+    Jika kalimat tidak cocok dengan chunk mana pun → src: LLM
+    """
+
+    sentences = sent_tokenize(answer)
+    cited_sentences = []
+
+    for s in sentences:
+        # Embedding kalimat
+        s_emb = embedder.encode(s, normalize_embeddings=True)
+
+        sims = []
+        for idx, chunk_text in enumerate(retrieved_chunks):
+            c_emb = embedder.encode(chunk_text, normalize_embeddings=True)
+            sim = float(np.dot(s_emb, c_emb))
+            sims.append((sim, retrieved_ids[idx]))
+
+        if not sims:
+            cited_sentences.append(f"{s} [src:LLM]")
+            continue
+
+        # Ambil chunk dengan similarity tertinggi
+        sims.sort(reverse=True, key=lambda x: x[0])
+        best_sim, best_cid = sims[0]
+
+        # Threshold citation
+        if best_sim >= threshold and best_cid is not None:
+            cited_sentences.append(f"{s} [src:{best_cid}]")
+        else:
+            cited_sentences.append(f"{s} [src:LLM]")
+
+    return " ".join(cited_sentences)
 
 # ===============================================================
 # 13. EXPORT EXCEL
@@ -614,7 +710,7 @@ def save_excel_report(
     contexts,
     ragas_scores_per_item,
     ragas_aggregate,
-    df_source  ,
+    df_source,
     chunks,
     retrieval_hits,
     semantic_scores,
@@ -624,54 +720,106 @@ def save_excel_report(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     excel_path = os.path.join(out_dir, f"{exp_id}_{stamp}.xlsx")
 
-    # Prepare dataframes
+    # Copy original dataset
     df_items = df_source.copy()
 
-    df_items["llm_answer"] = predictions
-   # df_items["contexts"] = contexts
-    # ===========================================================
-    #  FORMAT CONTEXTS: TAMPILKAN LIST DENGAN ID CHUNK
-    # ===========================================================
+    # ===================================================================
+    # 1. MAP CHUNK TO ID
+    # ===================================================================
+    chunk_to_id = {chunks[i]: i + 1 for i in range(len(chunks))}
 
-    # buat map chunk -> id
-    chunk_to_id = {chunks[i]: i+1 for i in range(len(chunks))}
-
+    # ===================================================================
+    # 2. FORMAT CONTEXT PER ITEM: WITH [id] + TEXT
+    # ===================================================================
     formatted_contexts = []
+    retrieved_ids_list = []
+    retrieved_sim_scores_list = []
+    retrieved_avg_sim_list = []
+    retrieved_top_sim_list = []
 
-    for ctx in contexts:
-        ctx_list = ctx.split("\n")  # karena retrieval selalu join pakai newline
+    from sentence_transformers import util
+
+    for q, retrieved_chunk_list in zip(questions, contexts):
+
+        # Format untuk laporan
         formatted = []
+        chunk_ids = []
+        sim_scores = []
 
-        for c in ctx_list:
-            chunk_id = chunk_to_id.get(c, None)
-            if chunk_id is not None:
-                formatted.append(f"[{chunk_id}] {c}")
+        q_emb = embedder.encode(q, normalize_embeddings=True)
+
+        for chunk_text in retrieved_chunk_list:
+
+            # ID chunk
+            cid = chunk_to_id.get(chunk_text, None)
+            chunk_ids.append(cid)
+
+            # similarity untuk laporan
+            c_emb = embedder.encode(chunk_text, normalize_embeddings=True)
+            sim = float(util.cos_sim(q_emb, c_emb)[0][0])
+            sim_scores.append(sim)
+
+            if cid:
+                formatted.append(f"[{cid}] {chunk_text}")
             else:
-                # fallback: chunk tidak terdeteksi
-                formatted.append(f"[?] {c}")
+                formatted.append(f"[?] {chunk_text}")
 
         formatted_contexts.append("\n".join(formatted))
+        retrieved_ids_list.append(chunk_ids)
+        retrieved_sim_scores_list.append(sim_scores)
+        retrieved_avg_sim_list.append(sum(sim_scores)/len(sim_scores))
+        retrieved_top_sim_list.append(max(sim_scores))
 
     df_items["contexts"] = formatted_contexts
+    df_items["retrieved_chunk_ids"] = retrieved_ids_list
+    df_items["retrieved_semantic_scores"] = retrieved_sim_scores_list
+    df_items["retrieved_avg_similarity"] = retrieved_avg_sim_list
+    df_items["retrieved_top_similarity"] = retrieved_top_sim_list
 
+    # ===================================================================
+    # 3. ADD LLM ANSWER & CITED ANSWER
+    # ===================================================================
+    df_items["llm_answer"] = predictions
 
+    cited_answers = []
+    for pred, retrieved_texts, retrieved_ids in zip(predictions, contexts, retrieved_ids_list):
 
-    df_items["context_precision"] = [r["context_precision"] for r in ragas_scores_per_item]
-    df_items["context_recall"] = [r["context_recall"] for r in ragas_scores_per_item]
-    df_items["answer_relevancy"] = [r["answer_relevancy"] for r in ragas_scores_per_item]
-    df_items["answer_correctness"] = [r["answer_correctness"] for r in ragas_scores_per_item]
-    df_items["faithfulness"] = [r["faithfulness"] for r in ragas_scores_per_item]
-    # NEW
+        cited = cite_answer_sentences_multichunk(
+            answer=pred,
+            retrieved_chunks=retrieved_texts,
+            retrieved_ids=retrieved_ids,
+            embedder=embedder,
+            threshold=0.30,
+            top_k=3
+        )
+
+        cited_answers.append(cited)
+
+    df_items["llm_answer_cited"] = cited_answers
+
+    # ===================================================================
+    # 4. RAGAS METRICS
+    # ===================================================================
+    df_items["context_precision"] = [x["context_precision"] for x in ragas_scores_per_item]
+    df_items["context_recall"] = [x["context_recall"] for x in ragas_scores_per_item]
+    df_items["answer_relevancy"] = [x["answer_relevancy"] for x in ragas_scores_per_item]
+    df_items["faithfulness"] = [x["faithfulness"] for x in ragas_scores_per_item]
+    df_items["answer_correctness"] = [x["answer_correctness"] for x in ragas_scores_per_item]
+
+    # Retrieval diagnostics
     df_items["retrieval_hit"] = retrieval_hits
     df_items["semantic_hit_score"] = semantic_scores
 
+    # ===================================================================
+    # 5. SUMMARY DATAFRAME
+    # ===================================================================
     df_summary = pd.DataFrame({
         "metric": [
             "context_precision",
             "context_recall",
             "answer_relevancy",
             "faithfulness",
-            "answer_correctness"
+            "answer_correctness",
         ],
         "score": [
             ragas_aggregate["context_precision"],
@@ -679,301 +827,23 @@ def save_excel_report(
             ragas_aggregate["answer_relevancy"],
             ragas_aggregate["faithfulness"],
             ragas_aggregate["answer_correctness"],
-        ]
+        ],
     })
 
-    # ===========================================================
-    #  RETRIEVAL CONTEXT FORMATTING WITH CHUNK ID + SIMILARITY
-    # ===========================================================
-
-    # 1. Build mapping chunk -> ID
-    chunk_to_id = {chunks[i]: i+1 for i in range(len(chunks))}
-
-    # 2. Temporary storage for detailed info
-    formatted_contexts = []
-    retrieved_ids_list = []
-    retrieved_count_list = []
-    retrieved_sim_scores_list = []
-    retrieved_avg_sim_list = []
-    retrieved_top_sim_list = []
-
-    from sentence_transformers import util
-
-    for row_context, row_question in zip(contexts, questions):
-
-        # Split retrieved context into list
-        retrieved_list = row_context.split("\n")
-
-        # Container for reconstructed formatted contexts
-        temp_formatted = []
-        temp_ids = []
-        temp_sims = []
-
-        # Compute similarity between each chunk and its corresponding question embedding
-        q_emb = embedder.encode(row_question, normalize_embeddings=True)
-
-        for chunk in retrieved_list:
-            cid = chunk_to_id.get(chunk, None)
-
-            # semantic similarity for diagnostics
-            c_emb = embedder.encode(chunk, normalize_embeddings=True)
-            sim = float(util.cos_sim(q_emb, c_emb)[0][0])
-
-            temp_sims.append(sim)
-
-            if cid is not None:
-                temp_ids.append(cid)
-                temp_formatted.append(f"[{cid}] {chunk}")
-            else:
-                temp_ids.append(None)
-                temp_formatted.append(f"[?] {chunk}")
-
-        # store
-        formatted_contexts.append("\n".join(temp_formatted))
-        retrieved_ids_list.append(temp_ids)
-        retrieved_count_list.append(len(temp_ids))
-        retrieved_sim_scores_list.append(temp_sims)
-        retrieved_avg_sim_list.append(sum(temp_sims) / len(temp_sims))
-        retrieved_top_sim_list.append(max(temp_sims))
-        
-
-    # overwrite df_items contexts with formatted version
-    df_items["contexts"] = formatted_contexts
-
-    # Add extra retrieval metadata columns
-    df_items["retrieved_chunk_ids"] = retrieved_ids_list
-    df_items["retrieved_chunk_count"] = retrieved_count_list
-    df_items["retrieved_semantic_scores"] = retrieved_sim_scores_list
-    df_items["retrieved_avg_similarity"] = retrieved_avg_sim_list
-    df_items["retrieved_top_similarity"] = retrieved_top_sim_list
-
+    # ===================================================================
+    # 6. HALLUCINATION FLAG
+    # ===================================================================
     df_items["hallucination_flag"] = [
         classify_hallucination(r) for r in ragas_scores_per_item
     ]
 
+    # ===================================================================
+    # 7. WRITE EXCEL (RESULTS + SUMMARY)
+    # ===================================================================
 
-
-
-
-    conf = build_confusion_matrix(ragas_scores_per_item)
-    df_conf = pd.DataFrame({
-        "Category": list(conf.keys()),
-        "Count": list(conf.values())
-    })
-
-    # Generate images
-    img_aggr = plot_ragas_aggregate(ragas_aggregate, out_dir)
-    img_trend = plot_ragas_distribution(ragas_scores_per_item, out_dir)
-
-    # Write Excel
     with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
         df_items.to_excel(writer, index=False, sheet_name="results")
         df_summary.to_excel(writer, index=False, sheet_name="summary")
-        df_conf.to_excel(writer, index=False, sheet_name="confusion_matrix")
-
-        # ====== CHUNKING SHEET ======
-        df_chunks = pd.DataFrame({
-            "chunk_id": list(range(1, len(chunks) + 1)),
-            "chunk_text": chunks,
-            "length_chars": [len(c) for c in chunks],
-            "length_tokens": [len(c.split()) for c in chunks]
-        })
-
-
-        # ===============================================================
-        #  EXTRA METRICS FOR CHUNKING QUALITY
-        # ===============================================================
-        from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
-
-        def jaccard_similarity(a: str, b: str):
-            set_a = set(a.lower().split())
-            set_b = set(b.lower().split())
-            if not set_a or not set_b:
-                return 0.0
-            return len(set_a & set_b) / len(set_a | set_b)
-
-        def bleu_similarity(a: str, b: str):
-            smoothie = SmoothingFunction().method2
-            try:
-                return sentence_bleu([b.split()], a.split(), smoothing_function=smoothie)
-            except:
-                return 0.0
-
-        def char_overlap(a: str, b: str):
-            set_a = set(a.lower())
-            set_b = set(b.lower())
-            if not set_a or not set_b:
-                return 0.0
-            return len(set_a & set_b) / len(set_a)
-
-        contexts_list = df_source["context"].tolist()
-
-        contexts_list = df_source["context"].tolist()
-
-        from sentence_transformers import util
-
-        gt_embs = embedder.encode(contexts_list, normalize_embeddings=True)
-        chunk_embs = embedder.encode(chunks, normalize_embeddings=True)
-
-
-        # skor max antara chunk dan semua groundtruth context
-        semantic = util.cos_sim(chunk_embs, gt_embs)
-
-        df_chunks["is_groundtruth"] = [
-            1 if max(row) >= 0.25 else 0
-            for row in semantic.tolist()
-        ]
-
-        # ================================================================
-        #  CHUNK RETRIEVAL PROBABILITY (softmax of semantic similarities)
-        # ================================================================
-        import numpy as np
-
-        # semantic adalah matrix [n_chunks x n_gt]
-        semantic_np = np.array(semantic.tolist())
-
-        # softmax row-wise
-        retrieval_prob = np.exp(semantic_np) / np.sum(np.exp(semantic_np), axis=1, keepdims=True)
-
-        # probability max untuk tiap chunk
-        df_chunks["retrieval_probability"] = retrieval_prob.max(axis=1)
-
-
-        # ================================================================
-        #   MULTI-THRESHOLD MATCH EVALUATION
-        # ================================================================
-
-        thresholds = [0.25, 0.35, 0.50, 0.70]
-
-        for t in thresholds:
-            df_chunks[f"match_t{int(t*100)}"] = [
-                1 if max(row) >= t else 0
-                for row in semantic_np
-            ]
-
-
-        # ================================================================
-        #  CHUNK COMPRESSION SCORE
-        # ================================================================
-        total_chars = sum(len(c) for c in chunks)
-
-        df_chunks["compression_score"] = [
-            len(c) / total_chars for c in chunks
-        ]
-        # ================================================================
-        #  TOP 3 MATCHES FOR EACH CHUNK
-        # ================================================================
-        top_match_rows = []
-        gt_list = contexts_list
-
-        for i, row in enumerate(semantic_np):
-            top3_idx = np.argsort(row)[::-1][:3]  # top 3 indices
-            for rank, gt_idx in enumerate(top3_idx, start=1):
-                top_match_rows.append({
-                    "chunk_id": i+1,
-                    "rank": rank,
-                    "gt_context": gt_list[gt_idx],
-                    "similarity": float(row[gt_idx])
-                })
-
-        df_top = pd.DataFrame(top_match_rows)
-        df_top.to_excel(writer, index=False, sheet_name="chunk_top_matches")
-
-
-        # ================================================================
-        #  HEATMAP VISUALIZATION
-        # ================================================================
-        import seaborn as sns
-
-        fig, ax = plt.subplots(figsize=(10, 6))
-        sns.heatmap(semantic_np, cmap="Blues", ax=ax)
-        ax.set_title("Chunk-to-Groundtruth Semantic Similarity Heatmap")
-
-        heatmap_path = os.path.join(out_dir, "chunk_heatmap.png")
-        plt.tight_layout()
-        plt.savefig(heatmap_path)
-        plt.close()
-
-        # add new sheet for heatmap
-        ws_h = writer.book.create_sheet("chunk_heatmap")
-        img_h = openpyxl.drawing.image.Image(heatmap_path)
-        img_h.anchor = "A1"
-        ws_h.add_image(img_h)
-
-
-        df_chunks.to_excel(writer, index=False, sheet_name="chunking")
-
-        # Format chunky for readability
-        ws_chunks = writer.sheets["chunking"]
-        from openpyxl.styles import Alignment
-
-        for row in ws_chunks.iter_rows():
-            for cell in row:
-                cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
-
-        # Auto column width
-        for column_cells in ws_chunks.columns:
-            max_length = 0
-            col = column_cells[0].column_letter
-            for cell in column_cells:
-                try:
-                    text = str(cell.value)
-                    if text is not None:
-                        max_length = max(max_length, len(text))
-                except:
-                    pass
-            ws_chunks.column_dimensions[col].width = min(max_length + 2, 50)
-
-
-        # ======== FORMAT SHEET RESULTS ==========
-        ws = writer.sheets["results"]
-        from openpyxl.styles import Alignment
-
-        # Wrap + alignment
-        for row in ws.iter_rows():
-            for cell in row:
-                cell.alignment = Alignment(
-                    wrap_text=True,
-                    vertical="top",
-                    horizontal="left"
-                )
-
-        # Auto-fit column width
-        for column_cells in ws.columns:
-            max_length = 0
-            col = column_cells[0].column_letter
-            for cell in column_cells:
-                try:
-                    text = str(cell.value)
-                    if text is not None:
-                        max_length = max(max_length, len(text))
-                except:
-                    pass
-            adjusted = min(max_length + 2, 40)
-            ws.column_dimensions[col].width = adjusted
-
-        # Auto row height
-        for row_idx in range(1, ws.max_row + 1):
-            ws.row_dimensions[row_idx].height = 30
-
-        # Insert images in summary
-        sheet = writer.sheets["summary"]
-        img1 = openpyxl.drawing.image.Image(img_aggr)
-        img1.anchor = "D2"
-        sheet.add_image(img1)
-
-        img2 = openpyxl.drawing.image.Image(img_trend)
-        img2.anchor = "D20"
-        sheet.add_image(img2)
-
-        img_hist = plot_correctness_histogram(ragas_scores_per_item, out_dir)
-
-        sheet = writer.sheets["summary"]
-        img3 = openpyxl.drawing.image.Image(img_hist)
-        img3.anchor = "D38"
-        sheet.add_image(img3)
-
-
 
     return excel_path
 
