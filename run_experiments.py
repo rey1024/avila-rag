@@ -8,6 +8,7 @@ import os
 import json
 import yaml
 import faiss
+import numpy as np
 
 import requests
 import matplotlib
@@ -276,7 +277,7 @@ def load_eval_dataset(master: dict):
             raise ValueError(f"Kolom '{col}' tidak ada di Excel.")
 
     # shorten for debugging if needed:
-    df = df.head(10)
+    #df = df.head(3)
 
     data = []
     for _, row in df.iterrows():
@@ -332,6 +333,9 @@ def run_rag_pipeline(exp: dict, master: dict):
 
     index = build_faiss_index(vectors)
     print("Embedding dan index FAISS siap.")
+    # Precompute embeddings for all chunks (cosine normalized)
+    all_chunk_embs = embedder.encode(chunks, normalize_embeddings=True)
+
 
     # -------------------------------------------------------------
     # 4. OLLAMA LLM
@@ -379,6 +383,14 @@ def run_rag_pipeline(exp: dict, master: dict):
     retrieval_hits = []
     semantic_scores = []
 
+        # NEW: retrieval diagnostic storage
+    gt_chunk_ids = []
+    gt_chunk_retrieved_list = []
+    gt_chunk_rank_list = []
+    gt_chunk_rr_list = []
+    gt_topk_sims = []
+
+
     # -------------------------------------------------------------
     # 6. LOOP EVALUASI
     # -------------------------------------------------------------
@@ -415,6 +427,18 @@ def run_rag_pipeline(exp: dict, master: dict):
 
 
         semantic_sim_list = util.cos_sim(gt_emb, retrieved_embeddings)[0].tolist()
+
+        gt_topk_sims.append(semantic_sim_list)
+
+
+        # ---------------------------------------------------------
+        # NEW: QUERY-LEVEL HEATMAP (TOP 20)
+        # ---------------------------------------------------------
+  
+
+
+        #old
+
         semantic_hit_score = max(semantic_sim_list)
 
         retrieval_hit = 1 if semantic_hit_score >= 0.25 else 0
@@ -422,8 +446,8 @@ def run_rag_pipeline(exp: dict, master: dict):
 
 
         # 2. Semantic similarity (retrieved chunks vs groundtruth)
-        retrieved_embeddings = embedder.encode(retrieved)
-        gt_emb = embedder.encode(gt_context)
+        # retrieved_embeddings = embedder.encode(retrieved)
+        # gt_emb = embedder.encode(gt_context)
 
         semantic_sim_list = util.cos_sim(gt_emb, retrieved_embeddings)[0].tolist()
         semantic_hit_score = max(semantic_sim_list) if semantic_sim_list else 0.0
@@ -432,8 +456,50 @@ def run_rag_pipeline(exp: dict, master: dict):
         retrieval_hits.append(retrieval_hit)
         semantic_scores.append(semantic_hit_score)
            # Show progress
-        if i % 5 == 0 or i == len(data):
-            print(f"  Progress: {i}/{len(data)}")
+
+        # ---------------------------------------------------------
+        # NEW METRICS: GT CHUNK MATCHING
+        # ---------------------------------------------------------
+
+        # ---------------------------------------------------------
+        # NEW METRICS: GT CHUNK MATCHING (OPTIMIZED)
+        # ---------------------------------------------------------
+
+        # 1) Encode groundtruth context once
+        gt_emb_single = embedder.encode(gt_context, normalize_embeddings=True)
+
+        # 2) Similarity matrix: gt_emb_single vs all chunk embeddings
+        sims_all = util.cos_sim(gt_emb_single, all_chunk_embs)[0].tolist()
+
+        # 3) Ambil chunk paling relevan
+        gt_chunk_id = int(np.argmax(sims_all)) + 1  # 1-based
+
+        # 4) Cek apakah gt_chunk_id ada di top-k retrieval
+        retrieved_ids_int = [
+            chunks.index(ch) + 1    # 1-based id
+            for ch in retrieved
+        ]
+        gt_chunk_retrieved = 1 if gt_chunk_id in retrieved_ids_int else 0
+
+        # 5) Ranking chunk groundtruth
+        sorted_ranks = np.argsort(sims_all)[::-1]
+        gt_chunk_rank = int(np.where(sorted_ranks == (gt_chunk_id - 1))[0][0]) + 1
+
+        # 6) RR (Reciprocal Rank)
+        gt_chunk_rr = round(1.0 / gt_chunk_rank, 4)
+
+        # Save
+        try:
+            gt_chunk_ids.append(gt_chunk_id)
+            gt_chunk_retrieved_list.append(gt_chunk_retrieved)
+            gt_chunk_rank_list.append(gt_chunk_rank)
+            gt_chunk_rr_list.append(gt_chunk_rr)
+        except NameError:
+            gt_chunk_ids = [gt_chunk_id]
+            gt_chunk_retrieved_list = [gt_chunk_retrieved]
+            gt_chunk_rank_list = [gt_chunk_rank]
+            gt_chunk_rr_list = [gt_chunk_rr]
+
 
     # -------------------------------------------------------------
     # 7. RAGAS EVALUATION
@@ -488,7 +554,7 @@ def run_rag_pipeline(exp: dict, master: dict):
     # -------------------------------------------------------------
     # 8. RAGAS SCORES
     # -------------------------------------------------------------
-    import numpy as np
+ 
 
     ragas_scores_per_item = []
     for i in range(len(questions)):
@@ -499,20 +565,6 @@ def run_rag_pipeline(exp: dict, master: dict):
             "faithfulness": fmt(scores["faithfulness"][i]),
             "answer_correctness": fmt(scores["answer_correctness"][i])
         })
-
-
-    def safe_mean(x):
-        # hilangkan None
-        if isinstance(x, list):
-            cleaned = [v for v in x if v is not None]
-        else:
-            cleaned = x
-
-        try:
-            return float(np.mean(cleaned))
-        except:
-            return 0.0
-
 
     ragas_aggregate = {
         "context_precision": fmt(np.mean(scores["context_precision"])),
@@ -538,7 +590,13 @@ def run_rag_pipeline(exp: dict, master: dict):
         chunks,
         retrieval_hits,
         semantic_scores,
-        embedder           
+        embedder,
+        gt_chunk_ids,
+        gt_chunk_retrieved_list,
+        gt_chunk_rank_list,
+        gt_chunk_rr_list,
+        gt_topk_sims                    
+
     )
 
 
@@ -654,7 +712,6 @@ def plot_correctness_histogram(ragas_scores, out_dir):
     plt.close()
     return path
 
-import numpy as np
 import nltk
 from nltk.tokenize import sent_tokenize
 try:
@@ -765,8 +822,15 @@ def save_excel_report(
     chunks,
     retrieval_hits,
     semantic_scores,
-    embedder
+    embedder,
+    gt_chunk_ids,
+    gt_chunk_retrieved_list,
+    gt_chunk_rank_list,
+    gt_chunk_rr_list,
+    gt_topk_sims,
+    
 ):
+
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     excel_path = os.path.join(out_dir, f"{exp_id}_{stamp}.xlsx")
@@ -821,6 +885,10 @@ def save_excel_report(
     df_items["retrieved_semantic_scores"] = retrieved_sim_scores_list
     df_items["retrieved_avg_similarity"] = retrieved_avg_sim_list
     df_items["retrieved_top_similarity"] = retrieved_top_sim_list
+    df_items["gt_chunk_id"] = gt_chunk_ids
+    df_items["gt_chunk_retrieved"] = gt_chunk_retrieved_list
+    df_items["gt_chunk_rank"] = gt_chunk_rank_list
+    df_items["gt_chunk_rr"] = gt_chunk_rr_list
 
     # ============================================================
     # 3. LLM ANSWER + CITED ANSWER
@@ -854,6 +922,13 @@ def save_excel_report(
 
     df_items["retrieval_hit"] = retrieval_hits
     df_items["semantic_hit_score"] = semantic_scores
+
+
+    # --- NEW METRICS ---
+    df_items["gt_chunk_id"] = gt_chunk_ids
+    df_items["gt_chunk_retrieved"] = gt_chunk_retrieved_list
+    df_items["gt_chunk_rank"] = gt_chunk_rank_list
+    df_items["gt_chunk_rr"] = gt_chunk_rr_list
 
     # ============================================================
     # 5. SUMMARY SHEET
@@ -912,6 +987,47 @@ def save_excel_report(
 
     df_top = pd.DataFrame(top_entries)
 
+
+    # ============================================================
+    # NEW: RETRIEVAL DIAGNOSTICS SHEET
+    # ============================================================
+    df_diag = pd.DataFrame({
+        "question": questions,
+        "gt_chunk_id": gt_chunk_ids,
+        "gt_rank": gt_chunk_rank_list,
+        "gt_rr": gt_chunk_rr_list,
+        "gt_retrieved_topk": gt_chunk_retrieved_list,
+        "topk_similarity_values": gt_topk_sims
+    })
+
+
+
+
+    # NEW: GT Rank Histogram
+    fig, ax = plt.subplots(figsize=(6,4))
+    ax.hist(gt_chunk_rank_list, bins=20)
+    ax.set_title("GT Chunk Rank Distribution")
+    ax.set_xlabel("Rank in Corpus")
+    ax.set_ylabel("Frequency")
+    gt_rank_hist_path = os.path.join(out_dir, "gt_rank_hist.png")
+    plt.tight_layout()
+    plt.savefig(gt_rank_hist_path)
+    plt.close()
+
+    # NEW: MRR Curve
+    fig, ax = plt.subplots(figsize=(6,4))
+    ax.plot(gt_chunk_rr_list, marker="o")
+    ax.set_title("Reciprocal Rank Curve (MRR per Query)")
+    ax.set_ylabel("RR")
+    ax.set_xlabel("Query Index")
+    rr_curve_path = os.path.join(out_dir, "gt_rr_curve.png")
+    plt.tight_layout()
+    plt.savefig(rr_curve_path)
+    plt.close()
+
+
+
+
     # ===================================================================
     # 9. GENERATE GRAPHICS
     # ===================================================================
@@ -937,6 +1053,7 @@ def save_excel_report(
         df_summary.to_excel(writer, index=False, sheet_name="summary")
         df_chunks.to_excel(writer, index=False, sheet_name="chunking")
         df_top.to_excel(writer, index=False, sheet_name="chunk_top_matches")
+        df_diag.to_excel(writer, index=False, sheet_name="retrieval_diagnostics")
 
         # add heatmap sheet
         ws_h = writer.book.create_sheet("chunk_heatmap")
@@ -950,6 +1067,8 @@ def save_excel_report(
         ws_sum.add_image(openpyxl.drawing.image.Image(img_trend), "D20")
         ws_sum.add_image(openpyxl.drawing.image.Image(img_hist), "D38")
 
+        ws_sum.add_image(openpyxl.drawing.image.Image(gt_rank_hist_path), "D56")
+        ws_sum.add_image(openpyxl.drawing.image.Image(rr_curve_path), "D75")
 
         # ============================================================
         # 🔥 ADVANCED FORMATTING (DITAMBAHKAN)
@@ -1054,7 +1173,12 @@ def main():
                 chunks ,
                 retrieval_hits,
                 semantic_scores,
-                embedder                    
+                embedder,
+                gt_chunk_ids,
+                gt_chunk_retrieved_list,
+                gt_chunk_rank_list,
+                gt_chunk_rr_list,
+                gt_topk_sims                    
             ) = run_rag_pipeline(exp, master)
 
             out_dir = auto_output_folder(exp_id)
@@ -1067,12 +1191,18 @@ def main():
                 contexts_used,
                 ragas_scores_per_item,
                 ragas_aggregate,
-                df_source ,
+                df_source,
                 chunks,
                 retrieval_hits,
                 semantic_scores,
-                embedder
+                embedder,
+                gt_chunk_ids,
+                gt_chunk_retrieved_list,
+                gt_chunk_rank_list,
+                gt_chunk_rr_list,
+                gt_topk_sims
             )
+
 
 
             summary[exp_id] = {
