@@ -41,6 +41,16 @@ load_dotenv()
 # 1. UTILITIES
 # ===============================================================
 
+def fmt(value, decimals=2):
+    """
+    Membulatkan angka ke sejumlah desimal yang ditentukan.
+    Jika value None/NaN/error → kembalikan 0.0
+    """
+    try:
+        return round(float(value), decimals)
+    except:
+        return 0.0
+
 def load_yaml(path: str):
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
@@ -281,6 +291,8 @@ def load_eval_dataset(master: dict):
     return data, df
 
 
+
+
 # ===============================================================
 # 9. RAG PIPELINE
 # ===============================================================
@@ -326,10 +338,31 @@ def run_rag_pipeline(exp: dict, master: dict):
     # -------------------------------------------------------------
     endpoint = master["endpoint"]
     model_name = exp["llm"]["model"]
+    from langchain_openai import ChatOpenAI
+
+    # Jika model OpenAI → inisialisasi di sini
+    if model_name.startswith("gpt") or "4o" in model_name:
+        rag_llm = ChatOpenAI(
+            model=model_name,
+            temperature=0,
+            openai_api_key=os.getenv("OPENAI_API_KEY")
+        )
+    else:
+        rag_llm = None
+
 
     def llm_generate(ctx: str, q: str):
         prompt = build_prompt(ctx, q)
+
+        # Jika model OpenAI → pakai ChatOpenAI
+        if rag_llm is not None:
+            response = rag_llm.invoke(prompt)
+            return response.content
+
+        # Selain itu → fallback ke Ollama
         return generate_with_ollama(prompt, endpoint, model_name)
+
+
 
     # -------------------------------------------------------------
     # 5. LOAD DATASET
@@ -421,6 +454,8 @@ def run_rag_pipeline(exp: dict, master: dict):
         openai_api_key=os.getenv("OPENAI_API_KEY")
     )
 
+
+
     ragas_embed = OpenAIEmbeddings(
         model="text-embedding-3-large",
         openai_api_key=os.getenv("OPENAI_API_KEY")
@@ -458,20 +493,36 @@ def run_rag_pipeline(exp: dict, master: dict):
     ragas_scores_per_item = []
     for i in range(len(questions)):
         ragas_scores_per_item.append({
-            "context_precision": float(scores["context_precision"][i]),
-            "context_recall": float(scores["context_recall"][i]),
-            "answer_relevancy": float(scores["answer_relevancy"][i]),
-            "faithfulness": float(scores["faithfulness"][i]),
-            "answer_correctness": float(scores["answer_correctness"][i])
+            "context_precision": fmt(scores["context_precision"][i]),
+            "context_recall": fmt(scores["context_recall"][i]),
+            "answer_relevancy": fmt(scores["answer_relevancy"][i]),
+            "faithfulness": fmt(scores["faithfulness"][i]),
+            "answer_correctness": fmt(scores["answer_correctness"][i])
         })
 
+
+    def safe_mean(x):
+        # hilangkan None
+        if isinstance(x, list):
+            cleaned = [v for v in x if v is not None]
+        else:
+            cleaned = x
+
+        try:
+            return float(np.mean(cleaned))
+        except:
+            return 0.0
+
+
     ragas_aggregate = {
-        "context_precision": float(np.mean(scores["context_precision"])),
-        "context_recall": float(np.mean(scores["context_recall"])),
-        "answer_relevancy": float(np.mean(scores["answer_relevancy"])),
-        "faithfulness": float(np.mean(scores["faithfulness"])),
-        "answer_correctness": float(np.mean(scores["answer_correctness"])),   # ADD THIS
+        "context_precision": fmt(np.mean(scores["context_precision"])),
+        "context_recall": fmt(np.mean(scores["context_recall"])),
+        "answer_relevancy": fmt(np.mean(scores["answer_relevancy"])),
+        "faithfulness": fmt(np.mean(scores["faithfulness"])),
+        "answer_correctness": fmt(np.mean(scores["answer_correctness"])),
     }
+
+
 
     # -------------------------------------------------------------
     # 9. RETURN FORMAT (untuk main dan save_excel_report)
@@ -720,17 +771,16 @@ def save_excel_report(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     excel_path = os.path.join(out_dir, f"{exp_id}_{stamp}.xlsx")
 
-    # Copy original dataset
     df_items = df_source.copy()
 
-    # ===================================================================
-    # 1. MAP CHUNK TO ID
-    # ===================================================================
-    chunk_to_id = {chunks[i]: i + 1 for i in range(len(chunks))}
+    # ============================================================
+    # 1. CHUNK → ID MAP
+    # ============================================================
+    chunk_to_id = {chunks[i]: i+1 for i in range(len(chunks))}
 
-    # ===================================================================
-    # 2. FORMAT CONTEXT PER ITEM: WITH [id] + TEXT
-    # ===================================================================
+    # ============================================================
+    # 2. RECONSTRUCT CONTEXT PER ITEM
+    # ============================================================
     formatted_contexts = []
     retrieved_ids_list = []
     retrieved_sim_scores_list = []
@@ -741,7 +791,6 @@ def save_excel_report(
 
     for q, retrieved_chunk_list in zip(questions, contexts):
 
-        # Format untuk laporan
         formatted = []
         chunk_ids = []
         sim_scores = []
@@ -749,12 +798,9 @@ def save_excel_report(
         q_emb = embedder.encode(q, normalize_embeddings=True)
 
         for chunk_text in retrieved_chunk_list:
-
-            # ID chunk
             cid = chunk_to_id.get(chunk_text, None)
             chunk_ids.append(cid)
 
-            # similarity untuk laporan
             c_emb = embedder.encode(chunk_text, normalize_embeddings=True)
             sim = float(util.cos_sim(q_emb, c_emb)[0][0])
             sim_scores.append(sim)
@@ -776,9 +822,9 @@ def save_excel_report(
     df_items["retrieved_avg_similarity"] = retrieved_avg_sim_list
     df_items["retrieved_top_similarity"] = retrieved_top_sim_list
 
-    # ===================================================================
-    # 3. ADD LLM ANSWER & CITED ANSWER
-    # ===================================================================
+    # ============================================================
+    # 3. LLM ANSWER + CITED ANSWER
+    # ============================================================
     df_items["llm_answer"] = predictions
 
     cited_answers = []
@@ -797,53 +843,162 @@ def save_excel_report(
 
     df_items["llm_answer_cited"] = cited_answers
 
-    # ===================================================================
+    # ============================================================
     # 4. RAGAS METRICS
-    # ===================================================================
+    # ============================================================
     df_items["context_precision"] = [x["context_precision"] for x in ragas_scores_per_item]
     df_items["context_recall"] = [x["context_recall"] for x in ragas_scores_per_item]
     df_items["answer_relevancy"] = [x["answer_relevancy"] for x in ragas_scores_per_item]
     df_items["faithfulness"] = [x["faithfulness"] for x in ragas_scores_per_item]
     df_items["answer_correctness"] = [x["answer_correctness"] for x in ragas_scores_per_item]
 
-    # Retrieval diagnostics
     df_items["retrieval_hit"] = retrieval_hits
     df_items["semantic_hit_score"] = semantic_scores
 
-    # ===================================================================
-    # 5. SUMMARY DATAFRAME
-    # ===================================================================
+    # ============================================================
+    # 5. SUMMARY SHEET
+    # ============================================================
     df_summary = pd.DataFrame({
-        "metric": [
-            "context_precision",
-            "context_recall",
-            "answer_relevancy",
-            "faithfulness",
-            "answer_correctness",
-        ],
-        "score": [
-            ragas_aggregate["context_precision"],
-            ragas_aggregate["context_recall"],
-            ragas_aggregate["answer_relevancy"],
-            ragas_aggregate["faithfulness"],
-            ragas_aggregate["answer_correctness"],
-        ],
+        "metric": list(ragas_aggregate.keys()),
+        "score": list(ragas_aggregate.values())
     })
 
-    # ===================================================================
-    # 6. HALLUCINATION FLAG
-    # ===================================================================
+    # ============================================================
+    # 6. HALLUCINATION CLASS
+    # ============================================================
     df_items["hallucination_flag"] = [
         classify_hallucination(r) for r in ragas_scores_per_item
     ]
 
-    # ===================================================================
-    # 7. WRITE EXCEL (RESULTS + SUMMARY)
-    # ===================================================================
+    # ============================================================
+    # 7. CHUNKING METRICS
+    # ============================================================
+    contexts_list = df_source["context"].tolist()
+    context_embs = embedder.encode(contexts_list, normalize_embeddings=True)
+    chunk_embs = embedder.encode(chunks, normalize_embeddings=True)
 
+    similarity_matrix = util.cos_sim(chunk_embs, context_embs).cpu().numpy()
+
+    df_chunks = pd.DataFrame({
+        "chunk_id": list(range(1, len(chunks)+1)),
+        "chunk_text": chunks,
+        "length_chars": [len(c) for c in chunks],
+        "length_tokens": [len(c.split()) for c in chunks],
+        "max_similarity": similarity_matrix.max(axis=1),
+        "is_groundtruth": (similarity_matrix.max(axis=1) >= 0.25).astype(int),
+    })
+
+    # retrieval probability (softmax)
+    prob = np.exp(similarity_matrix) / np.sum(np.exp(similarity_matrix), axis=1, keepdims=True)
+    df_chunks["retrieval_probability"] = prob.max(axis=1)
+
+    # multi-threshold flags
+    for t in [0.25, 0.35, 0.50, 0.70]:
+        df_chunks[f"match_t{int(t*100)}"] = (similarity_matrix.max(axis=1) >= t).astype(int)
+
+    # ===================================================================
+    # 8. TOP MATCHES SHEET
+    # ===================================================================
+    top_entries = []
+    for cid, row in enumerate(similarity_matrix):
+        top3 = np.argsort(row)[::-1][:3]
+        for rank, idx in enumerate(top3, start=1):
+            top_entries.append({
+                "chunk_id": cid+1,
+                "rank": rank,
+                "gt_context": contexts_list[idx],
+                "similarity": float(row[idx]),
+            })
+
+    df_top = pd.DataFrame(top_entries)
+
+    # ===================================================================
+    # 9. GENERATE GRAPHICS
+    # ===================================================================
+    img_aggr = plot_ragas_aggregate(ragas_aggregate, out_dir)
+    img_trend = plot_ragas_distribution(ragas_scores_per_item, out_dir)
+    img_hist = plot_correctness_histogram(ragas_scores_per_item, out_dir)
+
+    # heatmap
+    import seaborn as sns
+    fig, ax = plt.subplots(figsize=(10,6))
+    sns.heatmap(similarity_matrix, cmap="Blues", ax=ax)
+    ax.set_title("Chunk-to-Groundtruth Semantic Similarity Heatmap")
+    heatmap_path = os.path.join(out_dir, "chunk_heatmap.png")
+    plt.tight_layout()
+    plt.savefig(heatmap_path)
+    plt.close()
+
+    # ============================================================
+    # 10. WRITE EXCEL
+    # ============================================================
     with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
         df_items.to_excel(writer, index=False, sheet_name="results")
         df_summary.to_excel(writer, index=False, sheet_name="summary")
+        df_chunks.to_excel(writer, index=False, sheet_name="chunking")
+        df_top.to_excel(writer, index=False, sheet_name="chunk_top_matches")
+
+        # add heatmap sheet
+        ws_h = writer.book.create_sheet("chunk_heatmap")
+        img_h = openpyxl.drawing.image.Image(heatmap_path)
+        img_h.anchor = "A1"
+        ws_h.add_image(img_h)
+
+        # insert images in summary
+        ws_sum = writer.sheets["summary"]
+        ws_sum.add_image(openpyxl.drawing.image.Image(img_aggr), "D2")
+        ws_sum.add_image(openpyxl.drawing.image.Image(img_trend), "D20")
+        ws_sum.add_image(openpyxl.drawing.image.Image(img_hist), "D38")
+
+
+        # ============================================================
+        # 🔥 ADVANCED FORMATTING (DITAMBAHKAN)
+        # ============================================================
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.formatting.rule import ColorScaleRule
+
+        target_sheets = ["results", "summary", "chunking", "chunk_top_matches"]
+
+        for sheet_name in target_sheets:
+            ws = writer.sheets[sheet_name]
+
+            # Freeze header
+            ws.freeze_panes = "A2"
+
+            # Header bold + background
+            header_fill = PatternFill(start_color="DDDDDD", end_color="DDDDDD", fill_type="solid")
+            for cell in ws[1]:
+                cell.font = Font(bold=True)
+                cell.fill = header_fill
+
+            # Wrap + align + auto width
+            for column_cells in ws.columns:
+                max_len = 0
+                col_letter = column_cells[0].column_letter
+
+                for cell in column_cells:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
+                    try:
+                        max_len = max(max_len, len(str(cell.value)))
+                    except:
+                        pass
+
+                ws.column_dimensions[col_letter].width = min(max_len + 2, 40)
+
+            # Auto row height
+            for r in range(1, ws.max_row + 1):
+                ws.row_dimensions[r].height = 30
+
+            # Conditional formatting
+            if sheet_name == "results":
+                if "faithfulness" in df_items.columns:
+                    col = df_items.columns.get_loc("faithfulness") + 1
+                    ws.conditional_formatting.add(
+                        f"{chr(64+col)}2:{chr(64+col)}{ws.max_row}",
+                        ColorScaleRule(start_type='num', start_value=0, start_color='FF0000',
+                                       mid_type='num', mid_value=0.5, mid_color='FFFF00',
+                                       end_type='num', end_value=1, end_color='00FF00')
+                    )
 
     return excel_path
 
